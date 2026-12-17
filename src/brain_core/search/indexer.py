@@ -1,6 +1,7 @@
-"""Vault → notes / chunks / links, incremental by mtime and content hash.
+"""Vault → notes / chunks / links / vectors, incremental by mtime and content hash.
 
-Pure layer: stdlib + PyYAML only, so the test suite runs without a server.
+This module owns the only read-write connection to brain.db. It reads the vault and
+never writes it. The embedding model is injected, so tests run without it.
 """
 
 from __future__ import annotations
@@ -20,8 +21,10 @@ from pathlib import Path
 from typing import Iterator
 
 import yaml
+from sqlite_vec import serialize_float32
 
 from . import db
+from .embed import Embedder, embed_text, worth_embedding
 
 log = logging.getLogger(__name__)
 
@@ -31,8 +34,10 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^\s*(```|~~~)")
 CONFLICT = ".sync-conflict-"
 
-MAX_CHARS = 1600          # ~400 tokens
-OVERLAP = 240             # ~15%
+MAX_CHARS = 800           # ~200 tokens: an embedding averages its whole window into one point
+OVERLAP = 120             # ~15%
+EMBED_BATCH = 16
+SENTENCE_END = re.compile(r"[.!?…](?=\s)|\n[ \t]*(?=\n)")
 
 # Link targets with these extensions are attachments, not notes: they are
 # rendered as embeds and kept out of the links table (they'd all look broken).
@@ -80,16 +85,24 @@ def _headings_and_lines(body: str) -> Iterator[tuple[str | None, str]]:
         yield None, line
 
 
+def _cut(text: str, lo: int, hi: int) -> int:
+    """Where to end a window: after the last sentence or paragraph, else on whitespace."""
+    last = None
+    for last in SENTENCE_END.finditer(text, lo, hi):
+        pass
+    if last:
+        return last.end()
+    ws = max(text.rfind(" ", lo, hi), text.rfind("\n", lo, hi))
+    return ws if ws > lo else hi
+
+
 def _windows(text: str) -> Iterator[str]:
-    """Window a long section into ~MAX_CHARS pieces with OVERLAP, cutting on whitespace."""
+    """Window a long section into ~MAX_CHARS pieces with OVERLAP."""
     n, start = len(text), 0
     while start < n:
         end = min(start + MAX_CHARS, n)
         if end < n:
-            cut = max(text.rfind(" ", start + MAX_CHARS // 2, end),
-                      text.rfind("\n", start + MAX_CHARS // 2, end))
-            if cut > start:
-                end = cut
+            end = _cut(text, start + MAX_CHARS // 2, end)
         piece = text[start:end].strip()
         if piece:
             yield piece
@@ -288,12 +301,15 @@ class Indexer:
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     resolver: Resolver = field(default_factory=lambda: Resolver(()), repr=False)
     last: ScanStats | None = None
+    embedder: Embedder | None = None              # None = keyword index only
 
     def __post_init__(self) -> None:
         self.vault = Path(self.vault).resolve()
         con = db.connect(self.db_path)
         try:
             db.init(con)
+            if self.embedder and db.use_model(con, self.embedder.name, self.embedder.dim):
+                log.info("Embedding model is now %s: all chunks will be embedded", self.embedder.name)
             # Seed the resolver so rendering works before the first scan finishes.
             paths = [r[0] for r in con.execute("SELECT path FROM notes")]
             self.resolver = Resolver(paths)
@@ -303,10 +319,11 @@ class Indexer:
     # -- one note ----------------------------------------------------------
 
     def _sync_note(self, con: sqlite3.Connection, rel: str, prev, resolver: Resolver,
-                   force: bool) -> bool:
+                   force: bool, verify: bool = False) -> bool:
         full = self.vault / rel
         st = full.stat()
-        if prev is not None and not force and prev["mtime"] == st.st_mtime and prev["size"] == st.st_size:
+        if (prev is not None and not force and not verify
+                and prev["mtime"] == st.st_mtime and prev["size"] == st.st_size):
             return False                                   # untouched: not even read
 
         raw = full.read_bytes()
@@ -331,8 +348,8 @@ class Indexer:
         con.execute("DELETE FROM chunks WHERE note_path=?", (rel,))
         pieces = list(chunk(body)) or [(None, "")]         # empty notes stay findable by title
         con.executemany(
-            "INSERT INTO chunks(note_path,title,heading,ord,text) VALUES(?,?,?,?,?)",
-            [(rel, title, h, i, t) for i, (h, t) in enumerate(pieces)],
+            "INSERT INTO chunks(note_path,title,heading,ord,text,embed) VALUES(?,?,?,?,?,?)",
+            [(rel, title, h, i, t, int(worth_embedding(t))) for i, (h, t) in enumerate(pieces)],
         )
         con.execute("DELETE FROM links WHERE src=?", (rel,))
         con.executemany(
@@ -352,8 +369,12 @@ class Indexer:
 
     # -- whole vault -------------------------------------------------------
 
-    def scan(self, force: bool = False) -> ScanStats:
-        """Incremental rescan (or a full rebuild with force=True). Thread-safe."""
+    def scan(self, force: bool = False, verify: bool = False) -> ScanStats:
+        """Incremental rescan. Thread-safe.
+
+        `verify` hashes every file instead of trusting mtime and size (the catch-up
+        after downtime). `force` re-chunks everything, which also drops all vectors.
+        """
         with self.lock:
             t0 = time.perf_counter()
             stats = ScanStats(full=force)
@@ -371,7 +392,7 @@ class Indexer:
                     seen = set()
                     for rel in notes:
                         try:
-                            if self._sync_note(con, rel, prev.get(rel), resolver, force):
+                            if self._sync_note(con, rel, prev.get(rel), resolver, force, verify):
                                 stats.changed += 1
                             seen.add(rel)
                         except (OSError, UnicodeError) as e:   # vanished mid-scan, unreadable…
@@ -408,3 +429,63 @@ class Indexer:
                 log.info("Indexed %d notes (%d changed, %d deleted, %d errors) in %d ms",
                          stats.notes, stats.changed, stats.deleted, stats.errors, stats.duration_ms)
             return stats
+
+    # -- vectors -----------------------------------------------------------
+
+    def embed_pending(self, max_batches: int | None = None, skip: frozenset[str] = frozenset(),
+                      progress=None) -> int:
+        """Embed chunks lacking a vector. Returns how many were stored.
+
+        Commits per batch, so interrupting loses at most one batch and the next
+        run resumes. Inference happens outside the lock and any transaction.
+        `skip` holds notes that are still being edited.
+        """
+        if self.embedder is None:
+            return 0
+        con = db.connect(self.db_path)
+        try:
+            todo = [r for r in con.execute(PENDING_SQL) if r["note_path"] not in skip]
+            if max_batches is not None:
+                todo = todo[:max_batches * EMBED_BATCH]
+            done = 0
+            for i in range(0, len(todo), EMBED_BATCH):
+                batch = todo[i:i + EMBED_BATCH]
+                vectors = self.embedder.embed_docs(
+                    [embed_text(r["title"], r["heading"], r["text"]) for r in batch])
+                with self.lock:
+                    done += self._store(con, batch, vectors)
+                if progress:
+                    progress(min(i + EMBED_BATCH, len(todo)), len(todo))
+            return done
+        finally:
+            con.close()
+
+    def _store(self, con: sqlite3.Connection, batch, vectors) -> int:
+        stored = 0
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for row, vector in zip(batch, vectors, strict=True):
+                # A rescan may have replaced the chunk meanwhile, and SQLite reuses ids.
+                now = con.execute("SELECT title, heading, text FROM chunks WHERE id=?",
+                                  (row["id"],)).fetchone()
+                if now is None or tuple(now) != (row["title"], row["heading"], row["text"]):
+                    continue
+                con.execute("DELETE FROM chunks_vec WHERE rowid=?", (row["id"],))
+                con.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?,?)",
+                            (row["id"], serialize_float32(vector)))
+                con.execute("INSERT OR REPLACE INTO chunk_vec_state(chunk_id,model,embedded) VALUES(?,?,?)",
+                            (row["id"], self.embedder.name, time.time()))
+                stored += 1
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        return stored
+
+
+PENDING_SQL = """
+SELECT c.id, c.note_path, c.title, c.heading, c.text
+FROM chunks c LEFT JOIN chunk_vec_state s ON s.chunk_id = c.id
+WHERE c.embed = 1 AND s.chunk_id IS NULL
+ORDER BY c.id
+"""

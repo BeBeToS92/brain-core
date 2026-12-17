@@ -42,6 +42,15 @@
   </section>
   {% endif %}
 
+  {% if related %}
+  <section class="card">
+    <h2>Related, not linked</h2>
+    <ul class="list">
+      {% for n in related %}<li><a href="{{ note_href(n.path) }}">{{ n.title }}</a></li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
   {% if broken %}
   <section class="card">
     <h2>Broken links</h2>

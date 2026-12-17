@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }} · Brain{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>{{ heading }} <span class="badge">{{ notes | length }}</span></h2>
+  <ul class="list">
+    {% for n in notes %}
+    <li><a href="{{ note_href(n.path) }}">{{ n.title }}</a> <span class="muted">{{ n.path }}</span></li>
+    {% else %}
+    <li class="muted">{{ empty }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}

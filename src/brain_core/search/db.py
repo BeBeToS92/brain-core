@@ -7,7 +7,11 @@ simply dropped and rebuilt from the vault — no migrations, by design.
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+import sqlite_vec
+
+# Bump on any schema *or chunking* change: the index is rebuilt from the vault.
+SCHEMA_VERSION = 2
+DEFAULT_DIM = 384
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -28,7 +32,8 @@ CREATE TABLE IF NOT EXISTS chunks (
   title      TEXT NOT NULL,         -- denormalised so FTS can rank title hits
   heading    TEXT,                  -- nearest enclosing heading
   ord        INTEGER NOT NULL,
-  text       TEXT NOT NULL
+  text       TEXT NOT NULL,
+  embed      INTEGER NOT NULL DEFAULT 0   -- 1 when the chunk is worth a vector
 );
 CREATE INDEX IF NOT EXISTS chunks_by_note ON chunks(note_path);
 
@@ -71,9 +76,33 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+
+-- Which chunks currently hold a valid vector, under which model. Kept apart from
+-- `chunks` so re-embedding never rewrites chunk text.
+CREATE TABLE IF NOT EXISTS chunk_vec_state (
+  chunk_id  INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+  model     TEXT NOT NULL,
+  embedded  REAL NOT NULL          -- unix ts
+);
+"""
+
+# vec0 is a virtual table: no foreign keys, nothing cascades into it. The trigger
+# covers every way a chunk can disappear, including ON DELETE CASCADE from notes.
+VEC_TABLE = """
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+  embedding float[{dim}] distance_metric=cosine
+)
+"""
+VEC_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS chunks_vec_ad AFTER DELETE ON chunks BEGIN
+  DELETE FROM chunks_vec WHERE rowid = old.id;
+END
 """
 
 DROP = """
+DROP TRIGGER IF EXISTS chunks_vec_ad;
+DROP TABLE IF EXISTS chunk_vec_state;
+DROP TABLE IF EXISTS chunks_vec;
 DROP TABLE IF EXISTS chunks_fts;
 DROP TABLE IF EXISTS links;
 DROP TABLE IF EXISTS chunks;
@@ -82,13 +111,27 @@ DROP TABLE IF EXISTS meta;
 """
 
 
-def connect(db_path: Path | str) -> sqlite3.Connection:
-    """One connection per thread. Cheap enough to open per request."""
-    con = sqlite3.connect(str(db_path), timeout=15, isolation_level=None)
+def connect(db_path: Path | str, readonly: bool = False) -> sqlite3.Connection:
+    """One connection per thread. Cheap enough to open per request.
+
+    `readonly` is what the API gets: SQLite itself refuses its writes, so only
+    the indexer can modify the index.
+    """
+    if readonly:
+        target = Path(db_path).resolve().as_uri() + "?mode=ro"
+    else:
+        target = str(db_path)
+    # FastAPI may open, use and close a request's connection on different pool threads.
+    con = sqlite3.connect(target, uri=readonly, timeout=15, isolation_level=None,
+                          check_same_thread=False)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode = WAL")      # concurrent reads while the indexer writes
-    con.execute("PRAGMA synchronous = NORMAL")    # derived data; durability isn't worth fsyncs
-    con.execute("PRAGMA foreign_keys = ON")       # SQLite defaults this OFF, per connection
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)                          # per connection
+    con.enable_load_extension(False)
+    if not readonly:
+        con.execute("PRAGMA journal_mode = WAL")      # concurrent reads while the indexer writes
+        con.execute("PRAGMA synchronous = NORMAL")    # derived data; durability isn't worth fsyncs
+        con.execute("PRAGMA foreign_keys = ON")       # SQLite defaults this OFF, per connection
     return con
 
 
@@ -100,6 +143,32 @@ def init(con: sqlite3.Connection) -> None:
         con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     else:
         con.executescript(SCHEMA)
+    con.execute(VEC_TABLE.format(dim=int(get_meta(con, "embed_dim") or DEFAULT_DIM)))
+    con.execute(VEC_TRIGGER)
+
+
+def use_model(con: sqlite3.Connection, model: str, dim: int) -> bool:
+    """Make the vector table belong to `model`. True if it had to be reset.
+
+    A different model makes every stored vector meaningless without anything
+    failing, so a mismatch throws them all away.
+    """
+    if get_meta(con, "embed_model") == model and get_meta(con, "embed_dim") == str(dim):
+        return False
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        con.execute("DROP TRIGGER IF EXISTS chunks_vec_ad")
+        con.execute("DROP TABLE IF EXISTS chunks_vec")
+        con.execute(VEC_TABLE.format(dim=int(dim)))
+        con.execute(VEC_TRIGGER)
+        con.execute("DELETE FROM chunk_vec_state")
+        set_meta(con, "embed_model", model)
+        set_meta(con, "embed_dim", str(dim))
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return True
 
 
 def get_meta(con: sqlite3.Connection, key: str, default: str | None = None) -> str | None:

@@ -34,7 +34,7 @@ class Config:
     vault_name: str = "SecondBrain"
     # Vault-relative folders never indexed. Hidden dirs and *.sync-conflict-* are always skipped.
     exclude: tuple[str, ...] = ("Templates",)
-    rescan_seconds: int = 300
+    rescan_seconds: int = 3600                  # backstop scan; the watcher does the real work
     daily_dir: str = "Daily"
     daily_format: str = "%Y-%m-%d"
     inbox_dir: str = "00-Inbox"
@@ -42,6 +42,10 @@ class Config:
     cookie_secure: bool = True
     session_days: int = 30
     login_attempts_per_minute: int = 5
+    # Phase 4: embeddings. An empty model name means keyword search only.
+    embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embed_threads: int = 3
+    model_cache: Path | None = None
 
     def require_web_secrets(self) -> None:
         missing = [n for n, v in (("BRAIN_PASSWORD_HASH", self.password_hash),
@@ -79,10 +83,13 @@ def load_config() -> Config:
     from dotenv import load_dotenv
 
     load_dotenv()
+    db_path = Path(os.getenv("BRAIN_DB", "/srv/brain/brain.db"))
+    model = os.getenv("BRAIN_EMBED_MODEL", Config.embed_model).strip()
+    cache = os.getenv("BRAIN_MODEL_CACHE", "").strip()
     hef = os.getenv("BRAIN_HAILO_HEF", "").strip()
     return Config(
         vault=Path(os.getenv("BRAIN_VAULT", "/srv/brain/vault")),
-        db=Path(os.getenv("BRAIN_DB", "/srv/brain/brain.db")),
+        db=db_path,
         llm_enrich=_backend("BRAIN_LLM_ENRICH", "cpu"),
         llm_ask=_backend("BRAIN_LLM_ASK", "cpu"),
         api_host=os.getenv("BRAIN_API_HOST", "127.0.0.1"),
@@ -94,10 +101,14 @@ def load_config() -> Config:
         api_token=os.getenv("BRAIN_API_TOKEN", "").strip(),
         vault_name=os.getenv("BRAIN_VAULT_NAME", "SecondBrain"),
         exclude=_list(os.getenv("BRAIN_EXCLUDE", "Templates")),
-        rescan_seconds=max(_int("BRAIN_RESCAN_SECONDS", "300"), 10),
+        rescan_seconds=max(_int("BRAIN_RESCAN_SECONDS", "3600"), 10),
         daily_dir=os.getenv("BRAIN_DAILY_DIR", "Daily").strip("/"),
         daily_format=os.getenv("BRAIN_DAILY_FORMAT", "%Y-%m-%d"),
         inbox_dir=os.getenv("BRAIN_INBOX_DIR", "00-Inbox").strip("/"),
         inbox_tag=os.getenv("BRAIN_INBOX_TAG", "inbox"),
         cookie_secure=_bool(os.getenv("BRAIN_COOKIE_SECURE", "true")),
+        embed_model="" if model.lower() in {"off", "none"} else model,
+        embed_threads=max(_int("BRAIN_EMBED_THREADS", "3"), 1),
+        # Not fastembed's default (/tmp): a private /tmp would re-download on every restart.
+        model_cache=Path(cache).expanduser() if cache else db_path.parent / "models",
     )

@@ -7,6 +7,7 @@ User=brain
 EnvironmentFile=/etc/brain/core.env
 ExecStart=/srv/brain/venv/bin/brain serve
 Restart=on-failure
+Nice=5
 SupplementaryGroups=hailo
 
 [Install]

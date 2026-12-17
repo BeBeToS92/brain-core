@@ -7,6 +7,7 @@
       <a class="hit-title" href="{{ note_href(r.path) }}">{{ r.title }}</a>
       <div class="hit-path muted">
         {{ r.path }}{% if r.heading %} › {{ r.heading }}{% endif %}
+        <span class="badge" title="how it was found">{{ r.match }}</span>
         {% if r.hits > 1 %}<span class="badge" title="matching sections">{{ r.hits }}</span>{% endif %}
       </div>
       {% if r.snippet %}<p class="snippet">{{ r.snippet | safe }}</p>{% endif %}

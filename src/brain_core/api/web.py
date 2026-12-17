@@ -6,6 +6,7 @@ import logging
 from datetime import datetime
 from html import escape
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, FastAPI, Form, Query, Request
@@ -18,6 +19,7 @@ from ..search import db, query as search
 from . import auth, render, vault
 from ..config import Config
 from ..search.indexer import Indexer, note_title
+from ..search.watcher import Watcher
 
 log = logging.getLogger(__name__)
 
@@ -73,8 +75,9 @@ def _db_bytes(db_path: Path) -> int:
 # App factory
 # ---------------------------------------------------------------------------
 
-def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
-    """Build the app. Rescans are driven by the core scheduler, not by the app."""
+def create_app(cfg: Config, indexer: Indexer | None = None,
+               watcher: Watcher | None = None) -> FastAPI:
+    """Build the app. It only ever reads brain.db; writing is the indexer's job."""
     indexer = indexer or Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude)
     sessions = auth.Sessions(cfg.secret_key, cfg.session_days)
     limiter = auth.RateLimiter(cfg.login_attempts_per_minute, 60)
@@ -94,7 +97,7 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
 
     def get_con():
-        con = db.connect(cfg.db)
+        con = db.connect(cfg.db, readonly=True)
         try:
             yield con
         finally:
@@ -160,6 +163,9 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
         return {
             "ok": True,
             **search.stats(con),
+            **search.vector_stats(con),
+            "last_event": watcher.last_event if watcher else None,
+            "pending_events": watcher.pending_events if watcher else 0,
             "last_index": db.get_meta(con, "last_index"),
             "last_scan": jsonable_encoder(last) if last else None,
             "db_bytes": _db_bytes(cfg.db),
@@ -208,15 +214,11 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
 
     @r.get("/search")
     def do_search(request: Request, q: str = "", limit: int = Query(30, ge=1, le=200),
-                  con=Depends(get_con)):
+                  mode: Literal["hybrid", "kw", "vec"] = "hybrid", con=Depends(get_con)):
         q = q.strip()[:500]
-        results = search.search(con, q, limit) if q else []
+        results = search.hybrid(con, q, indexer.embedder, limit, mode) if q else []
         if wants_json(request):
-            for hit in results:
-                hit["url"] = render.note_href(hit["path"])
-                hit["obsidian"] = render.obsidian_uri(cfg.vault_name, hit["path"])
-                hit["open_url"] = "/open/" + quote(hit["path"])
-            return {"query": q, "count": len(results), "results": results}
+            return {"query": q, "count": len(results), "results": _with_urls(results)}
         if is_htmx(request):
             return page(request, "_results.html", q=q, results=results)
         return page(request, "search.html", q=q, results=results, live=True)
@@ -225,12 +227,40 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
     def inbox(request: Request, limit: int = Query(50, ge=1, le=500), con=Depends(get_con)):
         count, notes = search.inbox(con, cfg.inbox_dir, cfg.inbox_tag, limit)
         if wants_json(request):
-            for n in notes:
-                n["url"] = render.note_href(n["path"])
-                n["obsidian"] = render.obsidian_uri(cfg.vault_name, n["path"])
-                n["open_url"] = "/open/" + quote(n["path"])
-            return {"count": count, "notes": notes}
+            return {"count": count, "notes": _with_urls(notes)}
         return page(request, "inbox.html", count=count, notes=notes)
+
+    def _with_urls(notes: list[dict]) -> list[dict]:
+        for n in notes:
+            n["url"] = render.note_href(n["path"])
+            n["obsidian"] = render.obsidian_uri(cfg.vault_name, n["path"])
+            n["open_url"] = "/open/" + quote(n["path"])
+        return notes
+
+    def _listing(request: Request, heading: str, notes: list[dict], empty: str):
+        if wants_json(request):
+            return {"count": len(notes), "notes": _with_urls(notes)}
+        return page(request, "notes.html", heading=heading, notes=notes, empty=empty)
+
+    @r.get("/related/{path:path}")
+    def related(request: Request, path: str, limit: int = Query(5, ge=1, le=50),
+                con=Depends(get_con)):
+        rel = vault.rel_of(cfg.vault, vault.safe_path(cfg.vault, path))
+        if not con.execute("SELECT 1 FROM notes WHERE path=?", (rel,)).fetchone():
+            raise vault.NotFound("Not indexed yet")
+        notes = search.related(con, rel, indexer.embedder, limit)
+        return _listing(request, f"Related to {rel}", notes, "No unlinked neighbours.")
+
+    @r.get("/orphans")
+    def orphans(request: Request, con=Depends(get_con)):
+        return _listing(request, "Orphans", search.orphans(con, cfg.daily_dir), "No orphans.")
+
+    @r.get("/broken")
+    def broken(request: Request, con=Depends(get_con)):
+        links = search.broken_links(con)
+        if wants_json(request):
+            return {"count": len(links), "links": links}
+        return page(request, "broken.html", links=links)
 
     @r.get("/note/{path:path}")
     def note(request: Request, path: str, edit: bool = False, con=Depends(get_con)):
@@ -250,7 +280,8 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
             return page(request, "edit.html", text=text, **ctx)
         return page(request, "note.html", body_html=body_html,
                     backlinks=search.backlinks(con, rel),
-                    broken=search.broken_links(con, rel), **ctx)
+                    broken=search.broken_links(con, rel),
+                    related=search.related(con, rel, indexer.embedder), **ctx)
 
     @r.get("/open/{path:path}")
     def open_in_obsidian(path: str):
@@ -315,7 +346,14 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
 
     @r.post("/reindex")
     def reindex(request: Request):
-        stats = indexer.scan(force=True)
+        if watcher:
+            watcher.request_reindex()
+            if wants_json(request):
+                return JSONResponse({"queued": True}, status_code=202)
+            if is_htmx(request):
+                return HTMLResponse('<span class="ok">Reindex queued.</span>')
+            return RedirectResponse("/", status_code=303)
+        stats = indexer.scan(verify=True)
         if wants_json(request):
             return jsonable_encoder(stats)
         if is_htmx(request):
@@ -333,7 +371,9 @@ def create_app(cfg: Config, indexer: Indexer | None = None) -> FastAPI:
 
     def _reindex_quietly() -> None:
         try:
-            indexer.scan()
+            indexer.scan()                    # keyword results are current at once
+            if watcher:
+                watcher.wake()                    # vectors follow on the indexer thread
         except Exception:
             log.exception("Reindex after write failed; next scheduled scan will retry")
 

@@ -4,30 +4,56 @@ import argparse
 import json
 import logging
 import sys
+import time
+
+
+def _indexer(cfg):
+    from .search.embed import FastEmbedder
+    from .search.indexer import Indexer
+
+    cfg.db.parent.mkdir(parents=True, exist_ok=True)
+    embedder = (FastEmbedder(cfg.embed_model, cfg.model_cache, cfg.embed_threads)
+                if cfg.embed_model else None)
+    return Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude, embedder=embedder)
+
+
+def _index(cfg, force: bool, progress: bool) -> int:
+    """Catch the index up and exit. Safe to interrupt: the next run resumes."""
+    indexer = _indexer(cfg)
+    print(indexer.scan(force=force, verify=True), flush=True)
+    started = time.perf_counter()
+
+    def report(done: int, total: int) -> None:
+        rate = done / max(time.perf_counter() - started, 1e-9)
+        print(f"\rembedding {done}/{total} chunks ({rate:.0f}/s)", end="", flush=True)
+
+    count = indexer.embed_pending(progress=report if progress else None)
+    if progress and count:
+        print()
+    print(f"embedded {count} chunks in {time.perf_counter() - started:.1f}s")
+    return 0
 
 
 def _serve(cfg) -> int:
     import uvicorn
 
     from .api import create_app
-    from .jobs import Job, Scheduler
     from .llm import close_all
-    from .search.indexer import Indexer
+    from .search.watcher import Watcher
 
     cfg.require_web_secrets()
-    cfg.db.parent.mkdir(parents=True, exist_ok=True)
-    indexer = Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude)
-    # First tick runs immediately: full scan at startup, incremental rescans after.
-    # Enrich and digest jobs are registered here as their phases land.
-    scheduler = Scheduler([Job("reindex", cfg.rescan_seconds, indexer.scan)])
-    scheduler.start()
+    indexer = _indexer(cfg)
+    # Indexing is its own long-running task: catch-up scan, then filesystem events.
+    # The jobs scheduler comes back into use with enrich and digest.
+    watcher = Watcher(indexer, rescan_seconds=cfg.rescan_seconds)
+    watcher.start()
     try:
         # One worker on purpose: one WAL writer, one scheduler, one LLM session. Proxy headers
         # are trusted from localhost only (tailscale serve) so rate limiting sees the real IP.
-        uvicorn.run(create_app(cfg, indexer), host=cfg.api_host, port=cfg.api_port, workers=1,
+        uvicorn.run(create_app(cfg, indexer, watcher), host=cfg.api_host, port=cfg.api_port, workers=1,
                     proxy_headers=True, forwarded_allow_ips="127.0.0.1")
     finally:
-        scheduler.stop()
+        watcher.stop()
         close_all()
     return 0
 
@@ -35,8 +61,12 @@ def _serve(cfg) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="brain")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("serve", help="run the API and scheduler")
-    sub.add_parser("reindex", help="one full index scan, then exit (the job's --once entry)")
+    sub.add_parser("serve", help="run the API and the indexer task")
+    index = sub.add_parser("index", aliases=["reindex"], help="catch up the index and vectors, then exit")
+    index.add_argument("--rebuild", action="store_true",
+                       help="check every file and embed whatever lacks a vector (this is also the default)")
+    index.add_argument("--force", action="store_true", help="re-chunk and re-embed everything")
+    index.add_argument("--progress", action="store_true")
 
     llm = sub.add_parser("llm", help="LLM backend tools")
     llm_sub = llm.add_subparsers(dest="llm_cmd", required=True)
@@ -46,18 +76,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for noisy in ("httpx", "httpx2"):               # model download chatter
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     from .config import load_config
 
     cfg = load_config()
     if args.cmd == "serve":
         return _serve(cfg)
-    if args.cmd == "reindex":
-        from .search.indexer import Indexer
-
-        cfg.db.parent.mkdir(parents=True, exist_ok=True)
-        print(Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude).scan())
-        return 0
+    if args.cmd in ("index", "reindex"):
+        return _index(cfg, args.force, args.progress)
     if args.cmd == "llm" and args.llm_cmd == "probe":
         from .llm import close_all, get_llm
         from .llm.hailo import probe as run_probe

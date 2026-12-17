@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Broken links · Brain{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>Broken links <span class="badge">{{ links | length }}</span></h2>
+  <ul class="list">
+    {% for l in links %}
+    <li><a href="{{ note_href(l.src) }}">{{ l.src }}</a> <span class="broken-link">{{ l.target }}</span></li>
+    {% else %}
+    <li class="muted">No broken links.</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}
