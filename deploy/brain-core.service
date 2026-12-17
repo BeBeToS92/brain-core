@@ -1,0 +1,13 @@
+[Unit]
+Description=brain-core (API + scheduler)
+After=network-online.target syncthing.service
+
+[Service]
+User=brain
+EnvironmentFile=/etc/brain/core.env
+ExecStart=/srv/brain/venv/bin/brain serve
+Restart=on-failure
+SupplementaryGroups=hailo
+
+[Install]
+WantedBy=multi-user.target
