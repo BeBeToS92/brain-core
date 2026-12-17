@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<section id="results" class="results" aria-live="polite"></section>
+
+<section class="card">
+  <form class="append" action="/append" method="post"
+        hx-post="/append" hx-target="#append-status" data-reset>
+    <label for="daily-text">Add to <a href="{{ note_href(daily) }}">{{ daily }}</a></label>
+    <div class="row">
+      <input id="daily-text" type="text" name="text" placeholder="Quick line…" required
+             autocomplete="off" enterkeyhint="send">
+      <button type="submit">Add</button>
+    </div>
+    <div id="append-status" class="status"></div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Recent</h2>
+  <ul class="list">
+    {% for n in recent %}
+    <li><a href="{{ note_href(n.path) }}">{{ n.title }}</a>
+        <span class="muted">{{ n.mtime | fmt_time }}</span></li>
+    {% else %}
+    <li class="muted">Nothing indexed yet — first scan may still be running.</li>
+    {% endfor %}
+  </ul>
+</section>
+
+<footer class="foot muted">
+  <a href="/inbox">Inbox: {{ inbox_count }}</a> ·
+  {{ stats.notes }} notes · {{ stats.chunks }} chunks
+  <form class="inline" action="/reindex" method="post" hx-post="/reindex" hx-target="#reindex-status">
+    <button class="link" type="submit">Reindex</button>
+  </form>
+  <span id="reindex-status"></span>
+  <form class="inline" action="/logout" method="post"><button class="link" type="submit">Log out</button></form>
+</footer>
+{% endblock %}

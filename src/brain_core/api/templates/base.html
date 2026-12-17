@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1e1f24">
+  <meta name="referrer" content="no-referrer">
+  <meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "allowScriptTags": false, "historyCacheSize": 10, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "(400|409)", "swap": true, "error": false}, {"code": "401", "swap": false, "error": true}, {"code": "[45]..", "swap": false, "error": true}]}'>
+  <title>{% block title %}Brain{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  {% block header %}
+  <header class="top">
+    <a class="brand" href="/" aria-label="Home">🧠</a>
+    <form class="searchbar" action="/search" method="get" role="search">
+      <input type="search" name="q" value="{{ q or '' }}" placeholder="Search the vault…"
+             autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"
+             {% if live %}hx-get="/search" hx-trigger="input changed delay:250ms, search"
+             hx-target="#results" hx-push-url="true" hx-indicator=".top"{% endif %}
+             {% if live and not q %}autofocus{% endif %}>
+    </form>
+  </header>
+  {% endblock %}
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

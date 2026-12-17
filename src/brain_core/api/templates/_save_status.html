@@ -1,0 +1,7 @@
+{% if ok %}
+<span class="ok">{{ message }}</span>
+<input type="hidden" id="content-hash" name="content_hash" value="{{ content_hash }}" hx-swap-oob="true">
+{% else %}
+<span class="error">{{ message }}</span>
+<a href="{{ note_href(path) }}?edit=1" target="_blank" rel="noopener">Open current version</a>
+{% endif %}

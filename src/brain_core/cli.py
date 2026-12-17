@@ -10,14 +10,22 @@ def _serve(cfg) -> int:
     import uvicorn
 
     from .api import create_app
-    from .jobs import Scheduler
+    from .jobs import Job, Scheduler
     from .llm import close_all
+    from .search.indexer import Indexer
 
-    # Jobs (indexer rescan, enrich, digest) are registered here as their phases land.
-    scheduler = Scheduler([])
+    cfg.require_web_secrets()
+    cfg.db.parent.mkdir(parents=True, exist_ok=True)
+    indexer = Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude)
+    # First tick runs immediately: full scan at startup, incremental rescans after.
+    # Enrich and digest jobs are registered here as their phases land.
+    scheduler = Scheduler([Job("reindex", cfg.rescan_seconds, indexer.scan)])
     scheduler.start()
     try:
-        uvicorn.run(create_app(), host=cfg.api_host, port=cfg.api_port)
+        # One worker on purpose: one WAL writer, one scheduler, one LLM session. Proxy headers
+        # are trusted from localhost only (tailscale serve) so rate limiting sees the real IP.
+        uvicorn.run(create_app(cfg, indexer), host=cfg.api_host, port=cfg.api_port, workers=1,
+                    proxy_headers=True, forwarded_allow_ips="127.0.0.1")
     finally:
         scheduler.stop()
         close_all()
@@ -28,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="brain")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve", help="run the API and scheduler")
+    sub.add_parser("reindex", help="one full index scan, then exit (the job's --once entry)")
 
     llm = sub.add_parser("llm", help="LLM backend tools")
     llm_sub = llm.add_subparsers(dest="llm_cmd", required=True)
@@ -43,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     if args.cmd == "serve":
         return _serve(cfg)
+    if args.cmd == "reindex":
+        from .search.indexer import Indexer
+
+        cfg.db.parent.mkdir(parents=True, exist_ok=True)
+        print(Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude).scan())
+        return 0
     if args.cmd == "llm" and args.llm_cmd == "probe":
         from .llm import close_all, get_llm
         from .llm.hailo import probe as run_probe

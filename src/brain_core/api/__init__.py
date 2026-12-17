@@ -1,13 +1,11 @@
-from fastapi import FastAPI
+"""HTTP surface: HTML (Jinja2 + HTMX) and JSON behind one auth layer.
 
-from .. import __version__
+The pure layers (render, vault, auth) must stay importable without FastAPI, so the app
+factory is imported lazily.
+"""
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="brain-core", version=__version__)
+def create_app(*args, **kwargs):
+    from .web import create_app as _create_app
 
-    @app.get("/health")
-    def health() -> dict:
-        return {"status": "ok", "version": __version__}
-
-    return app
+    return _create_app(*args, **kwargs)

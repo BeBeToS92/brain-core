@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}{{ q }} · Brain{% endblock %}
+{% block content %}
+<section id="results" class="results" aria-live="polite">
+  {% include "_results.html" %}
+</section>
+{% endblock %}

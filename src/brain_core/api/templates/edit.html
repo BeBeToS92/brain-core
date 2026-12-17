@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Edit {{ title }} · Brain{% endblock %}
+{% block content %}
+<form class="editor" hx-patch="{{ note_href(path) }}" hx-target="#save-status">
+  <div class="note-head">
+    <h1>{{ title }}</h1>
+    <div class="note-path muted">{{ path }}</div>
+  </div>
+  <input type="hidden" id="content-hash" name="content_hash" value="{{ content_hash }}">
+  <textarea name="body" spellcheck="true" autocapitalize="sentences">{{ text }}</textarea>
+  <div class="row sticky">
+    <button type="submit">Save</button>
+    <a class="button secondary" href="{{ note_href(path) }}">Done</a>
+    <div id="save-status" class="status"></div>
+  </div>
+  <noscript><p class="error">Saving needs JavaScript (HTMX sends a PATCH).</p></noscript>
+</form>
+{% endblock %}

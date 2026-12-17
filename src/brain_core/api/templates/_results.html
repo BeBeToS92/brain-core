@@ -1,0 +1,20 @@
+{% if q %}
+  {% if results %}
+  <p class="muted count">{{ results | length }} note{{ "s" if results | length != 1 }}</p>
+  <ol class="hits">
+    {% for r in results %}
+    <li class="hit">
+      <a class="hit-title" href="{{ note_href(r.path) }}">{{ r.title }}</a>
+      <div class="hit-path muted">
+        {{ r.path }}{% if r.heading %} › {{ r.heading }}{% endif %}
+        {% if r.hits > 1 %}<span class="badge" title="matching sections">{{ r.hits }}</span>{% endif %}
+      </div>
+      {% if r.snippet %}<p class="snippet">{{ r.snippet | safe }}</p>{% endif %}
+      <a class="obsidian" href="{{ obsidian_uri(r.path) }}">Open in Obsidian</a>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="muted">Nothing for “{{ q }}”.</p>
+  {% endif %}
+{% endif %}

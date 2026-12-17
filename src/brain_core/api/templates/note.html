@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · Brain{% endblock %}
+{% block content %}
+<article class="note">
+  <div class="note-head">
+    <h1>{{ title }}</h1>
+    <div class="note-path muted">{{ path }}</div>
+    <nav class="actions">
+      <a class="button" href="{{ obsidian_uri(path) }}">Open in Obsidian</a>
+      <a class="button secondary" href="{{ note_href(path) }}?edit=1">Edit</a>
+    </nav>
+  </div>
+
+  {% if meta %}
+  <details class="props">
+    <summary>Properties</summary>
+    <dl>
+      {% for k, v in meta.items() %}
+      <dt>{{ k }}</dt>
+      <dd>{% if v is iterable and v is not string %}{{ v | join(", ") }}{% else %}{{ v }}{% endif %}</dd>
+      {% endfor %}
+    </dl>
+  </details>
+  {% endif %}
+
+  <div id="note-body" class="markdown">{{ body_html | safe }}</div>
+
+  <form class="append card" action="/append/{{ path | urlencode }}" method="post"
+        hx-post="/append/{{ path | urlencode }}" hx-target="#note-body" data-reset>
+    <div class="row">
+      <input type="text" name="text" placeholder="Append a line…" required autocomplete="off" enterkeyhint="send">
+      <button type="submit">Append</button>
+    </div>
+  </form>
+
+  {% if backlinks %}
+  <section class="card">
+    <h2>Backlinks</h2>
+    <ul class="list">
+      {% for b in backlinks %}<li><a href="{{ note_href(b.path) }}">{{ b.title }}</a></li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if broken %}
+  <section class="card">
+    <h2>Broken links</h2>
+    <ul class="list">
+      {% for b in broken %}<li class="broken-link">{{ b.target }}</li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+</article>
+{% endblock %}

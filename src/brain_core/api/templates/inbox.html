@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Inbox · Brain{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>Inbox <span class="badge">{{ count }}</span></h2>
+  <ul class="list">
+    {% for n in notes %}
+    <li><a href="{{ note_href(n.path) }}">{{ n.title }}</a>
+        <span class="muted">{{ n.mtime | fmt_time }}</span></li>
+    {% else %}
+    <li class="muted">Inbox zero.</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}

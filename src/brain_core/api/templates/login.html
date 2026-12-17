@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Log in · Brain{% endblock %}
+{% block header %}{% endblock %}
+{% block content %}
+<form class="login card" action="/login" method="post">
+  <h1>🧠 Brain</h1>
+  <input type="hidden" name="next" value="{{ next }}">
+  <input type="password" name="password" placeholder="Password" autocomplete="current-password"
+         required autofocus>
+  <button type="submit">Log in</button>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+</form>
+{% endblock %}

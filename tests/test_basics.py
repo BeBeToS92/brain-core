@@ -1,14 +1,8 @@
 import pytest
-from fastapi.testclient import TestClient
 
-from brain_core.api import create_app
 from brain_core.config import load_config
 from brain_core.jobs import Job, Scheduler
 from brain_core.llm import DeviceBusy, FakeLLM, GuardedLLM, close_all, get_llm
-
-
-def test_health():
-    assert TestClient(create_app()).get("/health").json()["status"] == "ok"
 
 
 def test_config_rejects_bad_backend(monkeypatch):

@@ -27,10 +27,52 @@ class Config:
     # Every published Hailo LLM has a 2048-token context shared by prompt AND output.
     hailo_hef: Path | None = None
     hailo_max_tokens: int = 1024
+    # Phase 3: search + web. Secrets are required by `brain serve`, not by every CLI command.
+    password_hash: str = ""
+    secret_key: str = ""
+    api_token: str = ""
+    vault_name: str = "SecondBrain"
+    # Vault-relative folders never indexed. Hidden dirs and *.sync-conflict-* are always skipped.
+    exclude: tuple[str, ...] = ("Templates",)
+    rescan_seconds: int = 300
+    daily_dir: str = "Daily"
+    daily_format: str = "%Y-%m-%d"
+    inbox_dir: str = "00-Inbox"
+    inbox_tag: str = "inbox"
+    cookie_secure: bool = True
+    session_days: int = 30
+    login_attempts_per_minute: int = 5
+
+    def require_web_secrets(self) -> None:
+        missing = [n for n, v in (("BRAIN_PASSWORD_HASH", self.password_hash),
+                                  ("BRAIN_SECRET_KEY", self.secret_key),
+                                  ("BRAIN_API_TOKEN", self.api_token)) if not v]
+        if missing:
+            raise SystemExit(f"{', '.join(missing)} not set")
+        if not self.vault.is_dir():
+            raise SystemExit(f"BRAIN_VAULT does not exist or is not a directory: {self.vault}")
+        if self.db.resolve().is_relative_to(self.vault.resolve()):
+            # The index is derived state; inside the vault it would be synced and committed.
+            raise SystemExit(f"BRAIN_DB must live outside the vault: {self.db}")
 
     @property
     def inbox(self) -> Path:
         return self.vault / "00-Inbox"
+
+
+def _bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _list(value: str) -> tuple[str, ...]:
+    return tuple(x.strip().strip("/") for x in value.split(",") if x.strip().strip("/"))
+
+
+def _int(name: str, default: str) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError as e:
+        raise SystemExit(f"{name} must be an integer") from e
 
 
 def load_config() -> Config:
@@ -47,4 +89,15 @@ def load_config() -> Config:
         api_port=int(os.getenv("BRAIN_API_PORT", "8080")),
         hailo_hef=Path(hef).expanduser() if hef else None,
         hailo_max_tokens=int(os.getenv("BRAIN_HAILO_MAX_TOKENS", "1024")),
+        password_hash=os.getenv("BRAIN_PASSWORD_HASH", "").strip(),
+        secret_key=os.getenv("BRAIN_SECRET_KEY", "").strip(),
+        api_token=os.getenv("BRAIN_API_TOKEN", "").strip(),
+        vault_name=os.getenv("BRAIN_VAULT_NAME", "SecondBrain"),
+        exclude=_list(os.getenv("BRAIN_EXCLUDE", "Templates")),
+        rescan_seconds=max(_int("BRAIN_RESCAN_SECONDS", "300"), 10),
+        daily_dir=os.getenv("BRAIN_DAILY_DIR", "Daily").strip("/"),
+        daily_format=os.getenv("BRAIN_DAILY_FORMAT", "%Y-%m-%d"),
+        inbox_dir=os.getenv("BRAIN_INBOX_DIR", "00-Inbox").strip("/"),
+        inbox_tag=os.getenv("BRAIN_INBOX_TAG", "inbox"),
+        cookie_secure=_bool(os.getenv("BRAIN_COOKIE_SECURE", "true")),
     )
