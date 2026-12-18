@@ -88,9 +88,25 @@ LIMIT ?
 """
 
 
-def keyword_search(con: sqlite3.Connection, raw: str, limit: int = 50) -> list[tuple[int, str, float]]:
+# Question words that would match nearly every chunk (English and Italian).
+STOPWORDS = frozenset("""
+and are about can did does for from had has have how its that the their there this was what when
+where which who why with you your
+alla alle che chi come con cosa cui dal dalla degli del della delle dello dove gli nel nella per
+perché più quale quali quando quanto questa questo sono sul sulla una uno
+""".split())
+
+
+def any_term_query(raw: str) -> str:
+    """For questions: OR the meaningful words. Requiring all of them matches almost nothing."""
+    terms = [t for t in _terms(raw) if len(t) > 2 and t.lower() not in STOPWORDS]
+    return " OR ".join(f'"{t}"' for t in dict.fromkeys(terms))
+
+
+def keyword_search(con: sqlite3.Connection, raw: str, limit: int = 50,
+                   any_term: bool = False) -> list[tuple[int, str, float]]:
     """Ranked chunk hits: [(chunk_id, note_path, score)], best first."""
-    q = fts_query(raw)
+    q = any_term_query(raw) if any_term else fts_query(raw)
     if not q:
         return []
     return [(r[0], r[1], r[2]) for r in con.execute(KEYWORD_SQL, (q, limit))]

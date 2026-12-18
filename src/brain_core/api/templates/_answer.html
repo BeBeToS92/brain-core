@@ -1,0 +1,14 @@
+<p class="answer">{{ answer_html | safe }}</p>
+{% if result.invalid %}<p class="error">Cites sources that don't exist: {{ result.invalid | join(", ") }}</p>{% endif %}
+{% if result.uncited %}<p class="error">No citations: treat this answer with suspicion.</p>{% endif %}
+{% if sources %}
+<ol class="hits">
+  {% for s in sources %}
+  <li class="hit">
+    [{{ s.n }}] <a class="hit-title" href="{{ s.url }}">{{ s.title }}</a>
+    <div class="hit-path muted">{{ s.path }}{% if s.heading %} › {{ s.heading }}{% endif %}</div>
+    <a class="obsidian" href="{{ s.obsidian }}">Open in Obsidian</a>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}

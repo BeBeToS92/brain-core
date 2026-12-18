@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-BACKENDS = frozenset({"hailo", "cpu", "cloud", "fake"})
+BACKENDS = frozenset({"hailo", "ollama", "cpu", "cloud", "fake"})
 
 
 def _backend(name: str, default: str) -> str:
@@ -27,6 +27,13 @@ class Config:
     # Every published Hailo LLM has a 2048-token context shared by prompt AND output.
     hailo_hef: Path | None = None
     hailo_max_tokens: int = 1024
+    # Ollama-compatible server: desktop Ollama, or hailo-ollama on the Pi.
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5:1.5b"
+    # Phase 5 /ask. The context is shared by prompt and answer; published Hailo LLMs have 2048.
+    context_tokens: int = 2048
+    ask_chunks: int = 4
+    ask_max_tokens: int = 400
     # Phase 3: search + web. Secrets are required by `brain serve`, not by every CLI command.
     password_hash: str = ""
     secret_key: str = ""
@@ -91,11 +98,16 @@ def load_config() -> Config:
         vault=Path(os.getenv("BRAIN_VAULT", "/srv/brain/vault")),
         db=db_path,
         llm_enrich=_backend("BRAIN_LLM_ENRICH", "cpu"),
-        llm_ask=_backend("BRAIN_LLM_ASK", "cpu"),
+        llm_ask=_backend("BRAIN_LLM_ASK", "ollama"),
         api_host=os.getenv("BRAIN_API_HOST", "127.0.0.1"),
         api_port=int(os.getenv("BRAIN_API_PORT", "8080")),
         hailo_hef=Path(hef).expanduser() if hef else None,
         hailo_max_tokens=int(os.getenv("BRAIN_HAILO_MAX_TOKENS", "1024")),
+        ollama_url=os.getenv("BRAIN_OLLAMA_URL", Config.ollama_url).strip(),
+        ollama_model=os.getenv("BRAIN_OLLAMA_MODEL", Config.ollama_model).strip(),
+        context_tokens=max(_int("BRAIN_CONTEXT_TOKENS", "2048"), 512),
+        ask_chunks=max(_int("BRAIN_ASK_CHUNKS", "4"), 1),
+        ask_max_tokens=max(_int("BRAIN_ASK_MAX_TOKENS", "400"), 32),
         password_hash=os.getenv("BRAIN_PASSWORD_HASH", "").strip(),
         secret_key=os.getenv("BRAIN_SECRET_KEY", "").strip(),
         api_token=os.getenv("BRAIN_API_TOKEN", "").strip(),

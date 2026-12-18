@@ -30,6 +30,7 @@ cp .env.example .env                              # then fill in the secrets bel
 pytest
 brain serve              # API + indexer task (catch-up scan, then filesystem events)
 brain index --progress   # catch up index and vectors, then exit (resumable)
+brain ask "question"     # answer from the vault, with sources
 brain llm probe          # time to first token on the configured LLM backend
 ```
 
@@ -54,6 +55,7 @@ $BRAIN_API_TOKEN` (the Telegram bot). Send `Accept: application/json` for JSON.
 | `GET /healthz`            | Note count, last scan, DB size (public)                             |
 | `GET /`                   | Search box, recent notes, inbox count                               |
 | `GET /search?q=&limit=`   | Hybrid results, one per note; `&mode=kw\|vec\|hybrid` for debugging |
+| `GET /ask`, `POST /ask`   | Question page; answer from the vault with cited sources (form `question`) |
 | `GET /related/{path}`     | Nearest notes not already linked                                    |
 | `GET /orphans`, `/broken` | Link hygiene lists                                                  |
 | `GET /inbox`              | Inbox count and newest notes                                        |
@@ -95,4 +97,7 @@ tested; smoke-tested against a real vault of 98 notes (indexed in about 0.5 s).
   `DeviceBusy`), `HailoLLM` (opened once, context cleared after every call), `FakeLLM`. The Hailo backend is written
   against the `hailo_platform.genai` API and tested only against a stand-in: it has not run on real hardware.
 
-Not built yet: `cpu` and `cloud` backends, enrich, `/ask` (Phase 5), deployment to the Pi.
+- `/ask` (Phase 5): 4 passages fused from an any-term keyword query and vector search, trimmed to the context budget,
+  citations checked. Needs `ollama` (desktop or `hailo-ollama`) or `hailo`.
+
+Not built yet: `cpu` and `cloud` backends, enrich (Phase 5), streaming answers, deployment to the Pi.

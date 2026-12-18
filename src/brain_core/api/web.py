@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+import re
 from html import escape
 from pathlib import Path
 from typing import Literal
@@ -18,6 +19,8 @@ from fastapi.templating import Jinja2Templates
 from ..search import db, query as search
 from . import auth, render, vault
 from ..config import Config
+from .. import ask as rag
+from ..llm import LLMUnavailable, get_llm
 from ..search.indexer import Indexer, note_title
 from ..search.watcher import Watcher
 
@@ -76,7 +79,7 @@ def _db_bytes(db_path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 def create_app(cfg: Config, indexer: Indexer | None = None,
-               watcher: Watcher | None = None) -> FastAPI:
+               watcher: Watcher | None = None, llm=None) -> FastAPI:
     """Build the app. It only ever reads brain.db; writing is the indexer's job."""
     indexer = indexer or Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude)
     sessions = auth.Sessions(cfg.secret_key, cfg.session_days)
@@ -222,6 +225,39 @@ def create_app(cfg: Config, indexer: Indexer | None = None,
         if is_htmx(request):
             return page(request, "_results.html", q=q, results=results)
         return page(request, "search.html", q=q, results=results, live=True)
+
+    @r.get("/ask", response_class=HTMLResponse)
+    def ask_page(request: Request):
+        return page(request, "ask.html")
+
+    @r.post("/ask")
+    def ask(request: Request, question: str = Form(""), con=Depends(get_con)):
+        question = question.strip()[:rag.MAX_QUESTION]
+        if not question:
+            return _error(request, 400, "Empty question")
+        try:
+            model = llm or get_llm(cfg.llm_ask, cfg)
+            result = rag.ask(con, model, question, indexer.embedder, chunks=cfg.ask_chunks,
+                             context_tokens=cfg.context_tokens, max_tokens=cfg.ask_max_tokens)
+        except (LLMUnavailable, NotImplementedError, SystemExit) as e:
+            # SystemExit: the Hailo backend reports a missing runtime or .hef that way.
+            log.warning("/ask failed: %s", e)
+            return _error(request, 503, f"The model is not available: {e}")
+        sources = _with_urls([{**s} for s in result.as_dict()["sources"]])
+        if wants_json(request):
+            return {**result.as_dict(), "sources": sources}
+        return page(request, "_answer.html", result=result, sources=sources,
+                    answer_html=_link_citations(result.answer, sources))
+
+    def _link_citations(text: str, sources: list[dict]) -> str:
+        urls = {s["n"]: s["url"] for s in sources}
+
+        def link(match: re.Match) -> str:
+            parts = [f'<a href="{escape(urls[n])}">{n}</a>' if n in urls else str(n)
+                     for n in (int(x) for x in match.group(1).split(","))]
+            return "[" + ", ".join(parts) + "]"
+
+        return rag.CITATION.sub(link, escape(text))
 
     @r.get("/inbox")
     def inbox(request: Request, limit: int = Query(50, ge=1, le=500), con=Depends(get_con)):

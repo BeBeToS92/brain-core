@@ -7,14 +7,18 @@ import sys
 import time
 
 
-def _indexer(cfg):
+def _indexer_embedder(cfg):
     from .search.embed import FastEmbedder
+
+    return (FastEmbedder(cfg.embed_model, cfg.model_cache, cfg.embed_threads)
+            if cfg.embed_model else None)
+
+
+def _indexer(cfg):
     from .search.indexer import Indexer
 
     cfg.db.parent.mkdir(parents=True, exist_ok=True)
-    embedder = (FastEmbedder(cfg.embed_model, cfg.model_cache, cfg.embed_threads)
-                if cfg.embed_model else None)
-    return Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude, embedder=embedder)
+    return Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude, embedder=_indexer_embedder(cfg))
 
 
 def _index(cfg, force: bool, progress: bool) -> int:
@@ -31,6 +35,33 @@ def _index(cfg, force: bool, progress: bool) -> int:
     if progress and count:
         print()
     print(f"embedded {count} chunks in {time.perf_counter() - started:.1f}s")
+    return 0
+
+
+def _ask(cfg, question: str) -> int:
+    from . import ask as rag
+    from .llm import LLMUnavailable, close_all, get_llm
+    from .search import db
+
+    if not cfg.db.exists():
+        raise SystemExit(f"No index at {cfg.db}: run `brain index` first")
+    con = db.connect(cfg.db, readonly=True)
+    try:
+        result = rag.ask(con, get_llm(cfg.llm_ask, cfg), question, _indexer_embedder(cfg),
+                         chunks=cfg.ask_chunks, context_tokens=cfg.context_tokens,
+                         max_tokens=cfg.ask_max_tokens)
+    except (LLMUnavailable, NotImplementedError) as e:
+        raise SystemExit(f"The model is not available: {e}") from e
+    finally:
+        con.close()
+        close_all()
+    print(result.answer)
+    for s in result.sources:
+        print(f"  [{s.n}] {s.path}" + (f" › {s.heading}" if s.heading else ""))
+    if result.invalid:
+        print(f"  warning: cites sources that don't exist: {result.invalid}")
+    if result.uncited:
+        print("  warning: no citations, treat with suspicion")
     return 0
 
 
@@ -68,10 +99,13 @@ def main(argv: list[str] | None = None) -> int:
     index.add_argument("--force", action="store_true", help="re-chunk and re-embed everything")
     index.add_argument("--progress", action="store_true")
 
+    ask = sub.add_parser("ask", help="answer a question from the vault (Phase 5 /ask)")
+    ask.add_argument("question", nargs="+")
+
     llm = sub.add_parser("llm", help="LLM backend tools")
     llm_sub = llm.add_subparsers(dest="llm_cmd", required=True)
     probe = llm_sub.add_parser("probe", help="measure time-to-first-token on the configured backend (Phase 5 §5.1)")
-    probe.add_argument("--backend", choices=["hailo", "fake"], default="hailo")
+    probe.add_argument("--backend", choices=["hailo", "ollama", "fake"], default="hailo")
     probe.add_argument("--runs", type=int, default=5)
 
     args = p.parse_args(argv)
@@ -86,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
         return _serve(cfg)
     if args.cmd in ("index", "reindex"):
         return _index(cfg, args.force, args.progress)
+    if args.cmd == "ask":
+        return _ask(cfg, " ".join(args.question))
     if args.cmd == "llm" and args.llm_cmd == "probe":
         from .llm import close_all, get_llm
         from .llm.hailo import probe as run_probe

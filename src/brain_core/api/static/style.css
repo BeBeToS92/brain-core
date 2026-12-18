@@ -115,3 +115,11 @@ mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 .
 
 /* login */
 .login { max-width: 22rem; margin: 18vh auto 0; display: grid; gap: .8rem; text-align: center; }
+
+/* ask */
+.ask-link { margin-left: .5rem; white-space: nowrap; }
+.ask-form { display: flex; gap: .5rem; margin: 1rem 0; flex-wrap: wrap; align-items: center; }
+.ask-form input { flex: 1; min-width: 12rem; }
+.thinking { display: none; }
+.htmx-request .thinking { display: inline; }
+.answer { white-space: pre-wrap; overflow-wrap: anywhere; }

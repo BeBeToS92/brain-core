@@ -9,6 +9,10 @@ class DeviceBusy(Exception):
     """A batch caller asked for the accelerator while someone else held it. Skip and retry later."""
 
 
+class LLMUnavailable(Exception):
+    """The backend is not installed, not running, or refused the request."""
+
+
 class LLM(Protocol):
     def generate(
         self,
