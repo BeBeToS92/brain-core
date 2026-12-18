@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 <section id="results" class="results" aria-live="polite"></section>
+{% if conflicts %}
+<p class="error">⚠️ {{ conflicts }} sync conflict{{ "s" if conflicts > 1 }}: send /conflicts in Telegram.</p>
+{% endif %}
 
 <section class="card">
   <form class="append" action="/append" method="post"

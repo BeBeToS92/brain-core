@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 BACKENDS = frozenset({"hailo", "ollama", "cpu", "cloud", "fake"})
 
@@ -53,6 +55,25 @@ class Config:
     embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embed_threads: int = 3
     model_cache: Path | None = None
+    # Phase 6: digest, health checks, resurfacing.
+    state_db: Path | None = None                # default: state.db next to brain.db
+    timezone: str = "Europe/Rome"
+    digest_time: str = "08:00"
+    archive_dir: str = "04-Archive"
+    telegram_token: str = ""
+    telegram_chat_id: str = ""
+    git_upstream: str = ""                      # "" = origin/<current branch>
+    restic_env: Path | None = None
+    restic_bin: str = "restic"
+    restic_tag: str = "brain"
+    snapshot_max_hours: float = 6
+    push_grace_minutes: float = 30
+    restic_max_hours: float = 36
+    index_max_minutes: float = 60
+
+    @property
+    def state_path(self) -> Path:
+        return self.state_db or self.db.parent / "state.db"
 
     def require_web_secrets(self) -> None:
         missing = [n for n, v in (("BRAIN_PASSWORD_HASH", self.password_hash),
@@ -65,6 +86,8 @@ class Config:
         if self.db.resolve().is_relative_to(self.vault.resolve()):
             # The index is derived state; inside the vault it would be synced and committed.
             raise SystemExit(f"BRAIN_DB must live outside the vault: {self.db}")
+        if self.state_path.resolve().is_relative_to(self.vault.resolve()):
+            raise SystemExit(f"BRAIN_STATE_DB must live outside the vault: {self.state_path}")
 
     @property
     def inbox(self) -> Path:
@@ -86,6 +109,28 @@ def _int(name: str, default: str) -> int:
         raise SystemExit(f"{name} must be an integer") from e
 
 
+def _number(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError as e:
+        raise SystemExit(f"{name} must be a number") from e
+
+
+def _digest_time(value: str) -> str:
+    try:
+        return datetime.strptime(value.strip(), "%H:%M").strftime("%H:%M")
+    except ValueError as e:
+        raise SystemExit(f"BRAIN_DIGEST_TIME={value!r} is not HH:MM") from e
+
+
+def _timezone(value: str) -> str:
+    try:
+        ZoneInfo(value)
+    except (ValueError, ZoneInfoNotFoundError) as e:
+        raise SystemExit(f"BRAIN_TIMEZONE={value!r} is not a known time zone") from e
+    return value
+
+
 def load_config() -> Config:
     from dotenv import load_dotenv
 
@@ -94,6 +139,10 @@ def load_config() -> Config:
     model = os.getenv("BRAIN_EMBED_MODEL", Config.embed_model).strip()
     cache = os.getenv("BRAIN_MODEL_CACHE", "").strip()
     hef = os.getenv("BRAIN_HAILO_HEF", "").strip()
+    state = os.getenv("BRAIN_STATE_DB", "").strip()
+    restic_env = os.getenv("BRAIN_RESTIC_ENV", "").strip()
+    chat = (os.getenv("BRAIN_TELEGRAM_CHAT_ID", "").strip()
+            or os.getenv("ALLOWED_USER_IDS", "").split(",")[0].strip())
     return Config(
         vault=Path(os.getenv("BRAIN_VAULT", "/srv/brain/vault")),
         db=db_path,
@@ -123,4 +172,18 @@ def load_config() -> Config:
         embed_threads=max(_int("BRAIN_EMBED_THREADS", "3"), 1),
         # Not fastembed's default (/tmp): a private /tmp would re-download on every restart.
         model_cache=Path(cache).expanduser() if cache else db_path.parent / "models",
+        state_db=Path(state).expanduser() if state else None,
+        timezone=_timezone(os.getenv("BRAIN_TIMEZONE", Config.timezone).strip()),
+        digest_time=_digest_time(os.getenv("BRAIN_DIGEST_TIME", Config.digest_time)),
+        archive_dir=os.getenv("BRAIN_ARCHIVE_DIR", Config.archive_dir).strip("/"),
+        telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+        telegram_chat_id=chat,
+        git_upstream=os.getenv("BRAIN_GIT_UPSTREAM", Config.git_upstream).strip(),
+        restic_env=Path(restic_env).expanduser() if restic_env else None,
+        restic_bin=os.getenv("BRAIN_RESTIC_BIN", Config.restic_bin).strip(),
+        restic_tag=os.getenv("BRAIN_RESTIC_TAG", Config.restic_tag).strip(),
+        snapshot_max_hours=_number("BRAIN_SNAPSHOT_MAX_HOURS", Config.snapshot_max_hours),
+        push_grace_minutes=_number("BRAIN_PUSH_GRACE_MINUTES", Config.push_grace_minutes),
+        restic_max_hours=_number("BRAIN_RESTIC_MAX_HOURS", Config.restic_max_hours),
+        index_max_minutes=_number("BRAIN_INDEX_MAX_MINUTES", Config.index_max_minutes),
     )

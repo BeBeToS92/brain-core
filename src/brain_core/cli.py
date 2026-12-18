@@ -65,6 +65,66 @@ def _ask(cfg, question: str) -> int:
     return 0
 
 
+def _monitor(cfg):
+    from .health import Monitor
+    from .state import State
+
+    return Monitor(cfg, State(cfg.state_path))
+
+
+def _scheduler(cfg, monitor, indexer):
+    from . import health, notify
+    from .jobs import Job, Scheduler, digest
+
+    # The heartbeat goes stale if this thread dies or one of the jobs hangs.
+    jobs = [Job("heartbeat", 30, lambda: monitor.state.set("heartbeat_scheduler", str(time.time())))]
+    if notify.configured(cfg):
+        jobs += [
+            Job("digest", 60, lambda: digest.send_if_due(cfg, monitor, indexer.embedder)),
+            Job("health", 300, lambda: health.alert_transitions(monitor, lambda t: notify.send(cfg, t))),
+        ]
+    else:
+        logging.getLogger(__name__).warning(
+            "No Telegram token or chat id: the digest and health alerts are off")
+        jobs.append(Job("health", 300, monitor.checks))     # keeps /healthz current
+    return Scheduler(jobs)
+
+
+def _debug_pause(watcher) -> None:
+    """`kill -USR1` pauses and resumes the indexer, to see `index stale` for real."""
+    import signal
+
+    if not hasattr(signal, "SIGUSR1"):
+        return
+
+    def toggle(*_):
+        watcher.paused = not watcher.paused
+        logging.getLogger(__name__).warning("Indexer %s", "PAUSED" if watcher.paused else "resumed")
+
+    signal.signal(signal.SIGUSR1, toggle)
+
+
+def _digest(cfg, send: bool) -> int:
+    from . import notify
+    from .jobs import digest
+
+    _indexer(cfg)                       # creates brain.db if it is missing
+    monitor = _monitor(cfg)
+    result = digest.build(cfg, monitor, _indexer_embedder(cfg))
+    print(result.text)
+    if send:
+        notify.send(cfg, result.text, result.buttons)
+        digest.mark_delivered(monitor, result)
+    return 0
+
+
+def _health(cfg) -> int:
+    checks = _monitor(cfg).checks(fresh=True)
+    for c in checks:
+        print(f"{'RED ' if c.bad else 'ok  '} {c.name:10} {c.text}")
+    return int(any(c.bad for c in checks))
+
+
 def _serve(cfg) -> int:
     import uvicorn
 
@@ -75,15 +135,19 @@ def _serve(cfg) -> int:
     cfg.require_web_secrets()
     indexer = _indexer(cfg)
     # Indexing is its own long-running task: catch-up scan, then filesystem events.
-    # The jobs scheduler comes back into use with enrich and digest.
     watcher = Watcher(indexer, rescan_seconds=cfg.rescan_seconds)
     watcher.start()
+    _debug_pause(watcher)
+    monitor = _monitor(cfg)
+    scheduler = _scheduler(cfg, monitor, indexer)
+    scheduler.start()
     try:
         # One worker on purpose: one WAL writer, one scheduler, one LLM session. Proxy headers
         # are trusted from localhost only (tailscale serve) so rate limiting sees the real IP.
-        uvicorn.run(create_app(cfg, indexer, watcher), host=cfg.api_host, port=cfg.api_port, workers=1,
+        uvicorn.run(create_app(cfg, indexer, watcher, monitor=monitor), host=cfg.api_host, port=cfg.api_port, workers=1,
                     proxy_headers=True, forwarded_allow_ips="127.0.0.1")
     finally:
+        scheduler.stop()
         watcher.stop()
         close_all()
     return 0
@@ -102,6 +166,10 @@ def main(argv: list[str] | None = None) -> int:
     ask = sub.add_parser("ask", help="answer a question from the vault (Phase 5 /ask)")
     ask.add_argument("question", nargs="+")
 
+    dig = sub.add_parser("digest", help="print today's digest (Phase 6)")
+    dig.add_argument("--send", action="store_true", help="also send it to Telegram")
+    sub.add_parser("health", help="run the health checks now; exit 1 if any is red")
+
     llm = sub.add_parser("llm", help="LLM backend tools")
     llm_sub = llm.add_subparsers(dest="llm_cmd", required=True)
     probe = llm_sub.add_parser("probe", help="measure time-to-first-token on the configured backend (Phase 5 §5.1)")
@@ -109,6 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--runs", type=int, default=5)
 
     args = p.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")        # emoji on a legacy Windows console
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     for noisy in ("httpx", "httpx2"):               # model download chatter
         logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -120,6 +190,10 @@ def main(argv: list[str] | None = None) -> int:
         return _serve(cfg)
     if args.cmd in ("index", "reindex"):
         return _index(cfg, args.force, args.progress)
+    if args.cmd == "digest":
+        return _digest(cfg, args.send)
+    if args.cmd == "health":
+        return _health(cfg)
     if args.cmd == "ask":
         return _ask(cfg, " ".join(args.question))
     if args.cmd == "llm" and args.llm_cmd == "probe":

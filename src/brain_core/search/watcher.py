@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 DEBOUNCE = 5.0            # quiet time per path: editors autosave, Syncthing writes then renames
 BATCHES_PER_STEP = 4      # embed in slices, so edits are noticed during a long backfill
 RETRY_SECONDS = 60.0      # after a failed embedding pass (model download, disk full…)
+HEARTBEAT_SECONDS = 30.0
 CHANGES = {"created", "modified", "deleted", "moved"}
 
 
@@ -42,6 +43,8 @@ class Watcher(FileSystemEventHandler):
         self._observer = None
         self._last_scan: float | None = None
         self._retry_at = 0.0
+        self._beat_at: float | None = None
+        self.paused = False                       # debug: SIGUSR1, to see the check go red
 
     # -- events (observer thread) ------------------------------------------
 
@@ -81,6 +84,8 @@ class Watcher(FileSystemEventHandler):
 
     def step(self) -> bool:
         """One pass. True if there is more embedding to do right away."""
+        if self.paused:
+            return False
         now = self._clock()
         with self._lock:
             due = [p for p, t in self._pending.items() if now - t >= self.debounce]
@@ -96,6 +101,11 @@ class Watcher(FileSystemEventHandler):
             # moves and link re-resolution all take the same, already tested path.
             self.indexer.scan(verify=catch_up or requested)
             self._last_scan = now
+
+        # After the scan on purpose: a scan that keeps failing must let the heartbeat go stale.
+        if self._beat_at is None or now - self._beat_at >= HEARTBEAT_SECONDS:
+            self.indexer.beat()
+            self._beat_at = now
 
         if now < self._retry_at:
             return False
@@ -128,6 +138,7 @@ class Watcher(FileSystemEventHandler):
             log.exception("Cannot watch the vault (inotify limit?); falling back to polling")
             self._observer = None
             self.rescan_seconds = min(self.rescan_seconds, 300)
+        self.indexer.beat()                       # no false alarm during the catch-up scan
         self._thread = threading.Thread(target=self._run, name="indexer", daemon=True)
         self._thread.start()
 

@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..search.indexer import ATTACHMENT_EXT
+from ..search.todos import TODO
 
 # One writer at a time inside this process (single uvicorn worker).
 WRITE_LOCK = threading.Lock()
@@ -149,6 +150,21 @@ def append_line(p: Path, text: str, now: datetime | None = None,
                     f.write(b"\n")
             f.write(entry.encode("utf-8"))
     return entry
+
+
+def tick_task(p: Path, line: int, text: str, expected_hash: str) -> None:
+    """Turn `[ ]` into `[x]` on one line, only if the file is exactly the one that was indexed."""
+    with WRITE_LOCK:
+        raw = p.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected_hash:
+            raise Conflict("Note changed since it was indexed, try again in a few seconds.")
+        lines = raw.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
+        current = lines[line - 1] if 0 < line <= len(lines) else ""
+        m = TODO.match(current.lstrip("\ufeff").rstrip("\r\n"))
+        if not m or m.group(1) != " " or m.group(2).strip() != text:
+            raise Conflict("That line is no longer the same open task.")
+        lines[line - 1] = current.replace("[ ]", "[x]", 1)
+        _atomic_write(p, "".join(lines).encode("utf-8", errors="surrogateescape"))
 
 
 def daily_header(now: datetime, title: str) -> str:

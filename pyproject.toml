@@ -23,6 +23,7 @@ dependencies = [
     "fastembed>=0.4",
     "sqlite-vec>=0.1.6",
     "watchdog>=4",
+    "tzdata; platform_system == 'Windows'",
 ]
 
 [project.optional-dependencies]

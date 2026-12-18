@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
+import time
 import re
 from html import escape
 from pathlib import Path
@@ -16,7 +17,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from ..search import db, query as search
+from .. import conflicts, health, resurface
+from ..jobs import digest
+from ..search import db, query as search, todos
+from ..state import State
 from . import auth, render, vault
 from ..config import Config
 from .. import ask as rag
@@ -79,9 +83,11 @@ def _db_bytes(db_path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 def create_app(cfg: Config, indexer: Indexer | None = None,
-               watcher: Watcher | None = None, llm=None) -> FastAPI:
+               watcher: Watcher | None = None, llm=None,
+               monitor: health.Monitor | None = None) -> FastAPI:
     """Build the app. It only ever reads brain.db; writing is the indexer's job."""
     indexer = indexer or Indexer(vault=cfg.vault, db_path=cfg.db, exclude=cfg.exclude)
+    monitor = monitor or health.Monitor(cfg, State(cfg.state_path))
     sessions = auth.Sessions(cfg.secret_key, cfg.session_days)
     limiter = auth.RateLimiter(cfg.login_attempts_per_minute, 60)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
@@ -163,8 +169,15 @@ def create_app(cfg: Config, indexer: Indexer | None = None,
     @app.get("/healthz")
     def healthz(con=Depends(get_con)):
         last = indexer.last
+        # `status` is about this process (the bot's watchdog reads it); `healthy` also covers
+        # backups and the index, which have their own alerts.
+        checks = {c.name: {"bad": c.bad, "text": c.text} for c in monitor.checks(cached_only=True)}
         return {
             "ok": True,
+            "status": "degraded" if checks["scheduler"]["bad"] else "ok",
+            "healthy": not any(c["bad"] for c in checks.values()),
+            "checks": checks,
+            "conflicts": conflicts.count(cfg.vault),
             **search.stats(con),
             **search.vector_stats(con),
             "last_event": watcher.last_event if watcher else None,
@@ -213,7 +226,8 @@ def create_app(cfg: Config, indexer: Indexer | None = None,
         count, _ = search.inbox(con, cfg.inbox_dir, cfg.inbox_tag, limit=0)
         return page(request, "index.html", q="", results=None, live=True,
                     recent=search.recent(con, 12), inbox_count=count,
-                    stats=search.stats(con), daily=_daily_rel())
+                    stats=search.stats(con), daily=_daily_rel(),
+                    conflicts=conflicts.count(cfg.vault))
 
     @r.get("/search")
     def do_search(request: Request, q: str = "", limit: int = Query(30, ge=1, le=200),
@@ -396,6 +410,67 @@ def create_app(cfg: Config, indexer: Indexer | None = None,
             return HTMLResponse(f'<span class="ok">Reindexed {stats.notes} notes '
                                 f'in {stats.duration_ms} ms.</span>')
         return RedirectResponse("/", status_code=303)
+
+    # -- Phase 6: ambient ---------------------------------------------------
+
+    @r.get("/digest")
+    def show_digest():
+        result = digest.build(cfg, monitor, indexer.embedder)
+        digest.mark_delivered(monitor, result)
+        return {"text": result.text, "buttons": result.buttons}
+
+    @r.get("/yesterday")
+    def yesterday(con=Depends(get_con)):
+        day = digest.local_now(cfg).date() - timedelta(days=1)
+        rows = con.execute("SELECT path, title FROM notes WHERE mtime >= ? AND mtime < ? "
+                           "ORDER BY mtime DESC", digest.day_bounds(day, cfg.timezone))
+        notes = [dict(row) for row in rows]
+        return {"date": day.isoformat(), "count": len(notes), "notes": _with_urls(notes)}
+
+    @r.get("/conflicts")
+    def list_conflicts():
+        found = []
+        # Notes first: plugin and workspace state under .obsidian/ can wait.
+        for c in sorted(conflicts.find(cfg.vault), key=lambda c: c.original.startswith(".")):
+            try:
+                found.append(conflicts.describe(cfg.vault, c))
+            except OSError:
+                log.warning("Cannot read %s", c.rel)
+        return {"count": len(found), "conflicts": _with_urls(found)}
+
+    @r.post("/conflicts/{ident}")
+    def resolve_conflict(ident: str, rev: str = Form(...),
+                         keep: Literal["current", "conflict"] = Form(...)):
+        result = conflicts.resolve(cfg.vault, ident, rev, keep)
+        _reindex_quietly()
+        return {"ok": True, **result}
+
+    @r.get("/todo")
+    def todo(con=Depends(get_con)):
+        today = digest.local_now(cfg).date()
+        groups = todos.open_by_note(con, today)
+        return {**todos.counts(con, today), "notes": _with_urls(groups)}
+
+    @r.post("/todo/{key}/done")
+    def done(key: str, con=Depends(get_con)):
+        task = todos.find(con, key)
+        if task is None:
+            raise vault.NotFound("Unknown task")
+        if not task["done"]:
+            full = vault.safe_path(cfg.vault, task["note_path"])
+            vault.tick_task(full, task["line"], task["text"], task["content_hash"])
+            log.info("Ticked a task in %s", task["note_path"])
+            _reindex_quietly()
+        return {"ok": True, "path": task["note_path"], "text": task["text"],
+                "already": bool(task["done"])}
+
+    @r.post("/resurface/{ident}")
+    def resurface_action(ident: str, action: Literal["opened", "snoozed", "archived"] = Form(...),
+                         con=Depends(get_con)):
+        path = resurface.act(monitor.state, con, ident, action, time.time())
+        if path is None:
+            raise vault.NotFound("Unknown note")
+        return {"ok": True, "action": action, **_with_urls([{"path": path}])[0]}
 
     @r.get("/media/{path:path}")
     def media(path: str):

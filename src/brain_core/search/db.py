@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite_vec
 
 # Bump on any schema *or chunking* change: the index is rebuilt from the vault.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_DIM = 384
 
 SCHEMA = """
@@ -72,6 +72,19 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS links_by_dst ON links(dst);
 
+-- Markdown checkboxes, done ones included.
+CREATE TABLE IF NOT EXISTS todos (
+  id        INTEGER PRIMARY KEY,
+  key       TEXT NOT NULL,          -- stable across reindexing, used by /done
+  note_path TEXT NOT NULL REFERENCES notes(path) ON DELETE CASCADE,
+  line      INTEGER NOT NULL,       -- 1-based line in the file
+  text      TEXT NOT NULL,
+  done      INTEGER NOT NULL,
+  due       TEXT
+);
+CREATE INDEX IF NOT EXISTS todos_open ON todos(done, due);
+CREATE INDEX IF NOT EXISTS todos_by_note ON todos(note_path);
+
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT
@@ -105,6 +118,7 @@ DROP TABLE IF EXISTS chunk_vec_state;
 DROP TABLE IF EXISTS chunks_vec;
 DROP TABLE IF EXISTS chunks_fts;
 DROP TABLE IF EXISTS links;
+DROP TABLE IF EXISTS todos;
 DROP TABLE IF EXISTS chunks;
 DROP TABLE IF EXISTS notes;
 DROP TABLE IF EXISTS meta;

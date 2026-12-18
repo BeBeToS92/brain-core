@@ -23,7 +23,7 @@ from typing import Iterator
 import yaml
 from sqlite_vec import serialize_float32
 
-from . import db
+from . import db, todos
 from .embed import Embedder, embed_text, worth_embedding
 
 log = logging.getLogger(__name__)
@@ -332,7 +332,8 @@ class Indexer:
             con.execute("UPDATE notes SET mtime=?, size=? WHERE path=?", (st.st_mtime, st.st_size, rel))
             return False                                   # touched, unchanged: no FTS churn
 
-        meta, body = parse(raw.decode("utf-8", errors="replace"))
+        text = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+        meta, body = parse(text)
         title = note_title(meta, rel)
         con.execute(
             """INSERT INTO notes(path,title,type,tags,created,mtime,size,content_hash)
@@ -350,6 +351,13 @@ class Indexer:
         con.executemany(
             "INSERT INTO chunks(note_path,title,heading,ord,text,embed) VALUES(?,?,?,?,?,?)",
             [(rel, title, h, i, t, int(worth_embedding(t))) for i, (h, t) in enumerate(pieces)],
+        )
+        con.execute("DELETE FROM todos WHERE note_path=?", (rel,))
+        first_line = text[:len(text) - len(body)].count("\n") + 1
+        con.executemany(
+            "INSERT INTO todos(key,note_path,line,text,done,due) VALUES(?,?,?,?,?,?)",
+            [(key, rel, line, task, done, due)
+             for key, line, task, done, due in todos.extract(rel, body, first_line)],
         )
         con.execute("DELETE FROM links WHERE src=?", (rel,))
         con.executemany(
@@ -429,6 +437,14 @@ class Indexer:
                 log.info("Indexed %d notes (%d changed, %d deleted, %d errors) in %d ms",
                          stats.notes, stats.changed, stats.deleted, stats.errors, stats.duration_ms)
             return stats
+
+    def beat(self) -> None:
+        """Proof that the indexer task is alive, written even when nothing changes."""
+        con = db.connect(self.db_path)
+        try:
+            db.set_meta(con, "heartbeat_indexer", str(time.time()))
+        finally:
+            con.close()
 
     # -- vectors -----------------------------------------------------------
 
