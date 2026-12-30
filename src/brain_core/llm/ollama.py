@@ -34,6 +34,8 @@ class OllamaLLM:
             "model": self.model,
             "messages": messages,
             "stream": stream,
+            # hailo-ollama unloads an idle model after ~5 min and reloading costs ~12 s: keep it resident.
+            "keep_alive": -1,
             # num_ctx matches the prompt budget, so the server never truncates on its own.
             "options": {"temperature": temperature, "num_predict": max_tokens,
                         "num_ctx": self.context_tokens, "seed": self.seed},

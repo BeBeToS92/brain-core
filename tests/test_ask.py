@@ -51,7 +51,8 @@ def test_not_in_the_vault(con):
     llm, fake = model("x")
     assert rag.ask(con, llm, "zzzqqq", None).answer == rag.NOT_FOUND
     assert not fake.calls                                   # nothing retrieved: model not called
-    said_no = rag.ask(con, model('"Not in the vault."')[0], "ranking", None)
+    # "zzzqqq" is nowhere, so no passage line can back an extractive answer either
+    said_no = rag.ask(con, model('"Not in the vault."')[0], "ranking zzzqqq", None)
     assert not said_no.found and said_no.sources == []
 
 
@@ -134,3 +135,43 @@ def test_ollama_backend(ollama_server):
 def test_ollama_not_running():
     with pytest.raises(LLMUnavailable):
         OllamaLLM("http://127.0.0.1:1", "m", timeout=2).generate("q")
+
+
+HITS = [{"path": "a.md", "title": "Tea", "heading": "Brewing",
+         "text": "Green tea is brewed at eighty degrees for two minutes."}]
+
+
+def test_ground_adds_a_missing_citation_to_a_supported_sentence():
+    assert rag.ground("Green tea is brewed for two minutes.", HITS) == "Green tea is brewed for two minutes [1]."
+
+
+def test_ground_drops_unsupported_sentences():
+    text = "Green tea is brewed for two minutes [1]. The moon landing happened in nineteen sixty nine [1]."
+    assert rag.ground(text, HITS) == "Green tea is brewed for two minutes [1]."
+    assert rag.ground("The moon landing happened in nineteen sixty nine.", HITS) == ""
+
+
+def test_ground_leaves_short_sentences_alone():
+    assert rag.ground("Yes.", HITS) == "Yes."
+
+
+def test_a_refusal_is_not_found_even_with_a_citation(con):
+    result = rag.ask(con, model("I am sorry, but I can't assist with that. [1]")[0], "ranking zzzqqq", None)
+    assert not result.found and result.answer == rag.NOT_FOUND and result.sources == []
+
+
+def test_a_refusal_falls_back_to_quoting_the_passage(con):
+    result = rag.ask(con, model("Not in the vault.")[0], "ranking function BM25", None)
+    assert result.found and result.extractive and not result.uncited
+    assert "BM25" in result.answer and [s.n for s in result.sources]
+
+
+def test_extract_stays_silent_when_nothing_matches():
+    hits = [{"path": "a.md", "title": "Tea", "heading": None, "text": "Green tea is brewed for two minutes."}]
+    assert rag.extract("What is the capital of Mongolia?", hits) is None
+    assert rag.extract("How long is green tea brewed?", hits).extractive
+
+
+def test_plain_flattens_a_fact_box():
+    box = "> [!info] Scheda\n> **Giocatori:** 2-4 (best 4) \u00b7 **Durata:** 60 min\n\n| a | b |\n|---|---|\n| x | y |"
+    assert rag.plain(box) == "Scheda\nGiocatori: 2-4 (best 4)\nDurata: 60 min\na; b\nx; y"

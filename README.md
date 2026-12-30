@@ -14,7 +14,8 @@ a thin HTTP client of the core.
 |------------------------------------|-------------------------------------------------------------------------------------------|-------|
 | `search/`                          | FTS5 + `sqlite-vec` index, embeddings, RRF (`db`, `indexer`, `query`, `embed`, `watcher`) | 3, 4  |
 | `api/`                             | FastAPI: HTML (Jinja2 + HTMX) and JSON behind one auth layer                              | 3+    |
-| `llm/`                             | `LLM` protocol, `hailo` / `cpu` / `cloud` backends, one device lock                       | 5     |
+| `llm/`                             | `LLM` protocol, `hailo` / `ollama` backends (`cpu`, `cloud` to come), one device lock    | 5     |
+| `ask`                              | `/ask`: retrieval, prompt, grounding checks, extractive fallback                          | 5     |
 | `jobs/`                            | Scheduler and the 08:00 `digest` (enrich later)                                           | 5, 6  |
 | `health`, `conflicts`, `resurface` | Health checks and alerts, sync conflicts, the daily old note                              | 6     |
 
@@ -118,21 +119,68 @@ sudo -u brain sh -c 'set -a; . /etc/brain/core.env; /srv/brain/venv/bin/brain in
 sudo systemctl start brain-core
 ```
 
+## Ask
+
+`POST /ask`, the `/ask` page, `brain ask "..."` and the bot's `/ask` all go through `ask.py`. A small model (1.5 B on the
+Hailo-10H) is unreliable, so the code does what it can and only asks the model to phrase the answer:
+
+- **Retrieval.** Passages (not notes) from an any-term keyword query fused with vector search. If the question names a
+  note ("Galaxy Trucker", "Heat: Pedal to the Metal"), that note's opening passage (its fact box) is always included
+  and the context is limited to that note, so a neighbour's facts cannot leak into the answer. A single common word
+  only counts as a name if it is written like the title ("Ranking", not "ranking").
+- **No model call** when a proper noun in the question appears in no retrieved passage ("Who designed Catan?"). The
+  answer is "Not in the vault.".
+- **Context.** Markdown is flattened to plain `Key: value` lines (fact boxes, tables, callouts) and trimmed to the
+  token budget by dropping the lowest-ranked passages.
+- **Grounding, in code.** Every sentence of the answer is checked against the excerpts: unsupported sentences, invented
+  figures or number words ("da due a quattordici" when the note says 2-4) are dropped; missing or wrong citations
+  are fixed; refusals (even translated ones) count as "not found".
+- **Extractive fallback.** If the model refuses or nothing it wrote survives, the lines that best match the question
+  are quoted verbatim, with citations, and the answer is marked `extractive: true`.
+
+The JSON answer is `answer`, `found`, `sources` (only the passages it cites), `invalid` (cited numbers that do not
+exist), `uncited` and `extractive`.
+
+Settings (`.env.example`): `BRAIN_LLM_ASK`, `BRAIN_OLLAMA_URL`, `BRAIN_OLLAMA_MODEL`, `BRAIN_CONTEXT_TOKENS`,
+`BRAIN_ASK_CHUNKS`, `BRAIN_ASK_MAX_TOKENS`.
+
+On the Pi the model is served by `hailo-ollama` (port 8000, model `qwen2.5-instruct:1.5b`) and `brain-core` is its only
+client. `hailo-ollama` unloads an idle model after about 5 minutes and reloading takes about 12 s, so requests send
+`keep_alive: -1` and `brain serve` loads the embedder and the model in a background thread at startup. It answers one
+request at a time, so a request that times out can leave work queued behind it; restart `hailo-ollama` if answers stall.
+`llama3.2:3b` also ran, but was slower and no better on this vault.
+
+`scripts/ask_eval.py` is the quality check: 35 questions (English and Italian, answerable, absent and
+near-miss) judged on the cited source and a key fact in the answer, not just on having a citation. Run it from the
+repo with `.env` loaded after any change to the prompt, the model or `ask.py`.
+
+```bash
+python scripts/ask_eval.py --recall   # no model: does the context hold the fact? (retrieval quality)
+python scripts/ask_eval.py --it       # only the Italian questions
+python scripts/ask_eval.py --fails    # print only the failures
+```
+
 ## Status
 
-Local development, no deployed instance yet. Phase 3 (search and web) is ported from the former `brain-api` repo and
-tested; smoke-tested against a real vault of 98 notes (indexed in about 0.5 s).
+Running on a Raspberry Pi 5 with a Hailo-10H, serving the model through `hailo-ollama`. The `hailo` backend (the
+`hailo_platform` Python wheel) is not what runs there: the service venv does not see the system package, and the
+Ollama-compatible route needs no wheel. Phase 3 (search and web) is ported from the former `brain-api` repo.
 
 - `search/` + `api/`: FTS5 index with incremental rescan and a wikilink graph, accent-insensitive BM25 search,
   rendered notes with backlinks, guarded edits, append, password and bearer auth with login rate limiting.
-- Phase 4: hybrid search, `/related`, `/orphans`, `/broken`, filesystem watcher (179 tests, 1 skipped).
+- Phase 4: hybrid search, `/related`, `/orphans`, `/broken`, filesystem watcher.
 - Phase 6: digest, health alerts, conflicts, todos, resurfacing. Tested locally, not yet on the Pi; nothing has been
   sent to a real chat.
 - `llm/`: `LLM` protocol, one shared device lock (`GuardedLLM`: interactive callers wait, batch callers get
-  `DeviceBusy`), `HailoLLM` (opened once, context cleared after every call), `FakeLLM`. The Hailo backend is written
-  against the `hailo_platform.genai` API and tested only against a stand-in: it has not run on real hardware.
+  `DeviceBusy`), `OllamaLLM` (HTTP, the one in use), `HailoLLM` (written against the `hailo_platform.genai` API, tested
+  only against a stand-in, never run on hardware), `FakeLLM`.
+- `/ask` (Phase 5): see Ask above. Cold start is covered by the warm-up and `keep_alive`; a warm answer takes 5 to 25 s
+  on the 1.5 B model.
 
-- `/ask` (Phase 5): 4 passages fused from an any-term keyword query and vector search, trimmed to the context budget,
-  citations checked. Needs `ollama` (desktop or `hailo-ollama`) or `hailo`.
+Not built yet: `cpu` and `cloud` backends, enrich (Phase 5), streaming answers.
 
-Not built yet: `cpu` and `cloud` backends, enrich (Phase 5), streaming answers, deployment to the Pi.
+Eval score today: 26 of 35 (context recall 14 of 14 on the answerable English questions). Known limits of the 1.5 B
+model: it can misread "how many / how big" questions, gives the what without the why on some "why" questions, and
+answers some Italian questions in English or garbles Italian words ("interauzione"). An Italian prompt plus a filter
+for words found nowhere in the vault was tried and scored worse (20 of 35), because the model refuses more often with
+an Italian prompt; Italian answer quality is open work.
