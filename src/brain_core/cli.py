@@ -125,7 +125,28 @@ def _health(cfg) -> int:
     return int(any(c.bad for c in checks))
 
 
+def _warm_up(cfg, indexer) -> None:
+    """Pay the cold-start costs at startup: load the model onto the accelerator and the embedder.
+
+    Best effort and off the request path: a failure only means the first /ask is slow again.
+    """
+    log = logging.getLogger("brain_core.warmup")
+    started = time.perf_counter()
+    try:
+        if indexer.embedder is not None:
+            indexer.embedder.embed_query("warm up")
+        if cfg.llm_ask in ("ollama", "hailo"):
+            from .llm import get_llm
+
+            get_llm(cfg.llm_ask, cfg).generate("ok", max_tokens=1, temperature=0.0, interactive=True)
+        log.info("warm-up done in %.1fs", time.perf_counter() - started)
+    except Exception as e:                                  # noqa: BLE001 - never block or crash startup
+        log.warning("warm-up skipped: %s", e)
+
+
 def _serve(cfg) -> int:
+    import threading
+
     import uvicorn
 
     from .api import create_app
@@ -141,6 +162,7 @@ def _serve(cfg) -> int:
     monitor = _monitor(cfg)
     scheduler = _scheduler(cfg, monitor, indexer)
     scheduler.start()
+    threading.Thread(target=_warm_up, args=(cfg, indexer), name="warm-up", daemon=True).start()
     try:
         # One worker on purpose: one WAL writer, one scheduler, one LLM session. Proxy headers
         # are trusted from localhost only (tailscale serve) so rate limiting sees the real IP.
